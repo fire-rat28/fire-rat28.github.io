@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Voice Recorder</title>
+  <style>
+    :root {
+      --bg: #0f0f0f;
+      --surface: #1b1b1b;
+      --border: #2e2e2e;
+      --text: #f5f5f5;
+      --muted: #999999;
+      --accent: #d71921; /* Nothing red */
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+      max-width: 540px; margin-inline: auto;
+    }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    h1 { font-size: 1.2rem; letter-spacing: 0.05em; text-transform: uppercase; margin: 0; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; margin-bottom: 16px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    select, input {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px; font-size: 0.95rem; width: 100%;
+    }
+    button {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 14px; font-size: 0.95rem; cursor: pointer;
+      white-space: nowrap;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .record-box { text-align: center; padding: 12px 0; }
+    #recordBtn {
+      width: 72px; height: 72px; border-radius: 50%; background: var(--accent);
+      border: none; color: white; font-weight: bold; font-size: 0.9rem;
+    }
+    #recordBtn.recording { animation: pulse 1.2s infinite; border-radius: 18px; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.5; } 100% { opacity: 1; } }
+    #timer { font-variant-numeric: tabular-nums; font-size: 1.4rem; margin-top: 10px; }
+    .tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 12px; }
+    .tab {
+      padding: 6px 12px; border-radius: 20px; border: 1px solid var(--border);
+      background: var(--surface); font-size: 0.85rem; cursor: pointer; white-space: nowrap;
+    }
+    .tab.active { background: var(--text); color: var(--bg); font-weight: 600; }
+    .item {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; margin-bottom: 10px;
+    }
+    .item-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .item-title { font-weight: 600; font-size: 0.95rem; }
+    .item-meta { font-size: 0.78rem; color: var(--muted); }
+    audio { width: 100%; height: 36px; margin-top: 6px; }
+    .actions { display: flex; gap: 8px; margin-top: 8px; }
+    .actions button { padding: 6px 10px; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>Recorder</h1>
+    <button id="newFolderBtn">+ Folder</button>
+  </header>
+
+  <div class="card">
+    <div class="row" style="margin-bottom: 10px;">
+      <select id="folderSelect"></select>
+      <input type="text" id="titleInput" placeholder="Recording name (optional)" />
+    </div>
+    <div class="record-box">
+      <button id="recordBtn">REC</button>
+      <div id="timer">00:00</div>
+    </div>
+  </div>
+
+  <div class="tabs" id="folderTabs"></div>
+  <div id="recordingsList"></div>
+
+  <script>
+    const DB_NAME = 'LocalVoiceRecorderDB';
+    const DB_VERSION = 1;
+    let db;
+    let folders = JSON.parse(localStorage.getItem('rec_folders')) || ['General', 'Work', 'Ideas'];
+    let activeFilter = 'All';
+    let mediaRecorder;
+    let audioChunks = [];
+    let timerInterval;
+    let seconds = 0;
+
+    function saveFolders() {
+      localStorage.setItem('rec_folders', JSON.stringify(folders));
+      renderFolderUI();
+    }
+
+    function renderFolderUI() {
+      const select = document.getElementById('folderSelect');
+      const currentVal = select.value;
+      select.innerHTML = folders.map(f => `<option value="${f}">${f}</option>`).join('');
+      if (folders.includes(currentVal)) select.value = currentVal;
+
+      const tabs = document.getElementById('folderTabs');
+      const allTabs = ['All', ...folders];
+      tabs.innerHTML = allTabs.map(f => `
+        <div class="tab ${activeFilter === f ? 'active' : ''}" onclick="setFilter('${f}')">${f}</div>
+      `).join('');
+    }
+
+    window.setFilter = (folder) => {
+      activeFilter = folder;
+      renderFolderUI();
+      loadRecordings();
+    };
+
+    document.getElementById('newFolderBtn').onclick = () => {
+      const name = prompt('Enter new folder name:');
+      if (name && name.trim() && !folders.includes(name.trim())) {
+        folders.push(name.trim());
+        saveFolders();
+      }
+    };
+
+    // Initialize IndexedDB
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = (e) => {
+      db = e.target.result;
+      db.createObjectStore('recordings', { keyPath: 'id', autoIncrement: true });
+    };
+    req.onsuccess = (e) => {
+      db = e.target.result;
+      renderFolderUI();
+      loadRecordings();
+    };
+
+    // Recording Logic
+    const recordBtn = document.getElementById('recordBtn');
+    const timerEl = document.getElementById('timer');
+
+    recordBtn.onclick = async () => {
+      if (!mediaRecorder || mediaRecorder.state === 'inactive') {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          mediaRecorder = new MediaRecorder(stream);
+          audioChunks = [];
+
+          mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
+          mediaRecorder.onstop = () => {
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            const titleInput = document.getElementById('titleInput');
+            const folder = document.getElementById('folderSelect').value;
+            const title = titleInput.value.trim() || `Recording ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+            
+            const tx = db.transaction('recordings', 'readwrite');
+            tx.objectStore('recordings').add({
+              title,
+              folder,
+              date: new Date().toLocaleDateString(),
+              blob
+            });
+            tx.oncomplete = () => {
+              titleInput.value = '';
+              loadRecordings();
+            };
+            stream.getTracks().forEach(t => t.stop());
+          };
+
+          mediaRecorder.start();
+          recordBtn.textContent = 'STOP';
+          recordBtn.classList.add('recording');
+          seconds = 0;
+          timerInterval = setInterval(() => {
+            seconds++;
+            const m = String(Math.floor(seconds / 60)).padStart(2, '0');
+            const s = String(seconds % 60).padStart(2, '0');
+            timerEl.textContent = `${m}:${s}`;
+          }, 1000);
+        } catch (err) {
+          alert('Microphone access denied. Make sure you are running this via localhost or HTTPS.');
+        }
+      } else {
+        mediaRecorder.stop();
+        recordBtn.textContent = 'REC';
+        recordBtn.classList.remove('recording');
+        clearInterval(timerInterval);
+        timerEl.textContent = '00:00';
+      }
+    };
+
+    function loadRecordings() {
+      const list = document.getElementById('recordingsList');
+      const tx = db.transaction('recordings', 'readonly');
+      const store = tx.objectStore('recordings');
+      const getAll = store.getAll();
+
+      getAll.onsuccess = () => {
+        const items = getAll.result.reverse().filter(item =>
+          activeFilter === 'All' || item.folder === activeFilter
+        );
+
+        if (!items.length) {
+          list.innerHTML = `<p style="color: var(--muted); text-align: center;">No recordings in ${activeFilter}.</p>`;
+          return;
+        }
+
+        list.innerHTML = '';
+        items.forEach(item => {
+          const url = URL.createObjectURL(item.blob);
+          const div = document.createElement('div');
+          div.className = 'item';
+          div.innerHTML = `
+            <div class="item-header">
+              <div>
+                <div class="item-title">${item.title}</div>
+                <div class="item-meta">${item.folder} • ${item.date}</div>
+              </div>
+            </div>
+            <audio controls src="${url}"></audio>
+            <div class="actions">
+              <button onclick="downloadRec(${item.id})">Save to Phone</button>
+              <button onclick="moveRec(${item.id})">Move Folder</button>
+              <button onclick="deleteRec(${item.id})">Delete</button>
+            </div>
+          `;
+          list.appendChild(div);
+        });
+      };
+    }
+
+    window.downloadRec = (id) => {
+      const tx = db.transaction('recordings', 'readonly');
+      tx.objectStore('recordings').get(id).onsuccess = (e) => {
+        const item = e.target.result;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(item.blob);
+        a.download = `${item.folder}_${item.title}.webm`;
+        a.click();
+      };
+    };
+
+    window.moveRec = (id) => {
+      const target = prompt(`Move to which folder?\nAvailable: ${folders.join(', ')}`);
+      if (target && folders.includes(target.trim())) {
+        const tx = db.transaction('recordings', 'readwrite');
+        const store = tx.objectStore('recordings');
+        store.get(id).onsuccess = (e) => {
+          const item = e.target.result;
+          item.folder = target.trim();
+          store.put(item);
+          tx.oncomplete = loadRecordings;
+        };
+      }
+    };
+
+    window.deleteRec = (id) => {
+      if (confirm('Delete this recording?')) {
+        const tx = db.transaction('recordings', 'readwrite');
+        tx.objectStore('recordings').delete(id);
+        tx.oncomplete = loadRecordings;
+      }
+    };
+  </script>
+</body>
+</html>
